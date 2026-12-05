@@ -36,6 +36,8 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static int platform_off_available, platform_reset_available;
+static void boot_reset_prepare_shutdown(void);
+static void boot_reset_clear_for_shutdown(void);
 static int platform_power_invoke(uint32_t fid) {
   const int64_t status = (int64_t)psci(fid, 0);
   // A completed PSCI transition never returns to this kernel.
@@ -45,10 +47,13 @@ static int platform_power_invoke(uint32_t fid) {
 static int platform_halt_restart(unsigned type) {
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
+  if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU || type == kPERestartCPU)
+    boot_reset_clear_for_shutdown();
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
                              platform_power_invoke);
 }
 void boot_reset_install_platform(void) {
+  boot_reset_prepare_shutdown();
   platform_off_available = (int32_t)psci(PsciFeatures, BootPowerOff) >= 0;
   platform_reset_available = (int32_t)psci(PsciFeatures, BootPowerReset) >= 0;
   int (*expected)(unsigned) = NULL;
@@ -215,3 +220,48 @@ int boot_reset_bootloader(char *text, unsigned cap) {
   psci(PsciSystemReset, 0);
   return 99;   // SYSTEM_RESET returned
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static volatile uint32_t *shutdown_obs_ch, *shutdown_chn_ch;
+static unsigned shutdown_sdam_ready;
+
+static void boot_reset_prepare_shutdown(void) {
+  if (__atomic_load_n(&shutdown_sdam_ready, __ATOMIC_ACQUIRE)) return;
+  struct br_arbiter a = {0};
+  struct br_found f = {0};
+  a.ee = 0;
+  a.core = map(SpmiCore, SpmiCoreSize);
+  a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
+  const int found = (a.core && a.cnfg) ? br_find(&a, &f) : -1;
+  if (a.core) ml_io_unmap((vm_offset_t)a.core, SpmiCoreSize);
+  if (a.cnfg) ml_io_unmap((vm_offset_t)a.cnfg, SpmiCnfgSize);
+  if (found != 0 || f.apid < 0 || f.owner != a.ee) {
+    IOLog("[power] shutdown SDAM map skipped find=%d apid=%d owner=%d\n", found, f.apid, f.owner);
+    return;
+  }
+  const uint64_t obs_pa = (uint64_t)SpmiObsrvr + (uint64_t)BR_OBS_APID_STRIDE * (uint64_t)(unsigned)f.apid;
+  const uint64_t chn_pa = (uint64_t)SpmiChnls + (uint64_t)BR_CHNL_APID_STRIDE * (uint64_t)(unsigned)f.apid;
+  volatile uint32_t *obs_page = map(obs_pa & ~0xfffull, 0x1000);
+  volatile uint32_t *chn_page = map(chn_pa, 0x1000);
+  if (!obs_page || !chn_page) {
+    if (obs_page) ml_io_unmap((vm_offset_t)obs_page, 0x1000);
+    if (chn_page) ml_io_unmap((vm_offset_t)chn_page, 0x1000);
+    IOLog("[power] shutdown SDAM map failed apid=%d\n", f.apid);
+    return;
+  }
+  shutdown_obs_ch = obs_page + ((obs_pa & 0xfffull) / 4);
+  shutdown_chn_ch = chn_page;
+  __atomic_store_n(&shutdown_sdam_ready, 1, __ATOMIC_RELEASE);
+  IOLog("[power] shutdown SDAM clear armed apid=%d\n", f.apid);
+}
+
+static void boot_reset_clear_for_shutdown(void) {
+  boot_reset_watchdog_stop();
+  smc2(BR_WDT_CONTROL, BR_WDT_DISABLE, 0, NULL);
+  if (!__atomic_load_n(&shutdown_sdam_ready, __ATOMIC_ACQUIRE)) return;
+  struct br_arbiter dummy = {0};
+  uint8_t before = 0xff, after = 0xff;
+  const int rc = br_clear_bootloader(shutdown_obs_ch, shutdown_chn_ch, &dummy, 0, &before, &after);
+  IOLog("[power] clear bootloader cell %02x -> %02x rc=%d\n", before, after, rc);
+}
+#endif

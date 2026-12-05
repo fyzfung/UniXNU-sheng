@@ -41,7 +41,8 @@ def main():
         subprocess.run(['sudo', sys.executable, str(ROOT / 'scripts/make-macos-data-seed.py'),
                         str(source.disk_image('OS')), str(seed), '--gib',
                         str(ctx.board['payload']['runtime']['data_gib']), '--skip-setup',
-                        '--user-stdin', '--auto-login'],
+                        '--user-stdin', '--auto-login', '--volume-uuid',
+                        os.environ.get('UNIXNU_DATA_VOLUME_UUID', '9124C1D4-9B35-4967-A746-56CD69B86A64')],
                        input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
         subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
     policies = ctx.device / 'scripts/policies' / ctx.work.parent.name
