@@ -11,6 +11,10 @@ on:
         description: Build the userdata root image
         type: boolean
         default: true
+      data_seed_only:
+        description: Only generate a fresh 48 GiB data.dbr seed
+        type: boolean
+        default: true
       export_build_inputs:
         description: Export cached XNU objects and the SDK for a local build
         type: boolean
@@ -84,6 +88,7 @@ jobs:
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
       - name: Refresh pinned translator checkout
+        if: ${{ !inputs.data_seed_only }}
         run: |
           python3 - <<'PYTHON'
           import hashlib, json, shutil, subprocess
@@ -100,7 +105,12 @@ jobs:
           stamp.parent.mkdir(parents=True, exist_ok=True)
           stamp.write_text(signature + '\n')
           PYTHON
+      - name: Install minimal tools (data seed only)
+        if: inputs.data_seed_only
+        run: |
+          brew install blacktop/tap/ipsw openssl@3 zstd
       - name: Install build tools
+        if: ${{ !inputs.data_seed_only }}
         run: |
           brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
           {
@@ -121,6 +131,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
       - name: Identify kernel SDK cache
+        if: ${{ !inputs.data_seed_only }}
         id: kernel-sdk
         run: |
           python3 - <<'PYTHON'
@@ -132,6 +143,7 @@ jobs:
               output.write('key=' + key + '\n')
           PYTHON
       - name: Restore kernel compile records
+        if: ${{ !inputs.data_seed_only }}
         id: kernel-cache
         uses: actions/cache/restore@v4
         with:
@@ -144,25 +156,50 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
       - name: Prepare installation
         working-directory: UniXNU
+        env:
+          DATA_SEED_ONLY: ${{ inputs.data_seed_only }}
         run: |
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          mkdir -p ../device/drivers/Ath12kWifi/deps/freebsd
-          git -C ../device/drivers/Ath12kWifi/deps/freebsd init -q
-          git -C ../device/drivers/Ath12kWifi/deps/freebsd sparse-checkout init --cone
-          git -C ../device/drivers/Ath12kWifi/deps/freebsd fetch -q --depth 1 https://github.com/freebsd/freebsd-src.git 95719d8a895bf8170851e9844d9b4092b1d2b6fe
-          git -C ../device/drivers/Ath12kWifi/deps/freebsd checkout -q FETCH_HEAD
-          if [ '${{ inputs.root_storage }}' = true ]; then
+          if [ "$DATA_SEED_ONLY" = true ]; then
+            rm -f out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            python3 - <<'PYTHON'
+            from pathlib import Path
+            p = Path('../device/scripts/prepare-macos-install.py')
+            s = p.read_text()
+            old = "str(ctx.board['payload']['runtime']['data_gib'])"
+            assert old in s, f'pattern not found in {p}'
+            p.write_text(s.replace(old, "'48'"))
+            print('Patched prepare-macos-install.py -> --gib 48')
+            PYTHON
             python3 ../device/scripts/prepare-macos-install.py
           else
-            python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+            mkdir -p ../device/drivers/Ath12kWifi/deps/freebsd
+            git -C ../device/drivers/Ath12kWifi/deps/freebsd init -q
+            git -C ../device/drivers/Ath12kWifi/deps/freebsd sparse-checkout init --cone
+            git -C ../device/drivers/Ath12kWifi/deps/freebsd fetch -q --depth 1 https://github.com/freebsd/freebsd-src.git 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+            git -C ../device/drivers/Ath12kWifi/deps/freebsd checkout -q FETCH_HEAD
+            if [ '${{ inputs.root_storage }}' = true ]; then
+              python3 ../device/scripts/prepare-macos-install.py
+            else
+              python3 ../device/scripts/prepare-macos-install.py --reuse-policies
+            fi
           fi
+      - name: Upload 48G data.dbr
+        if: inputs.data_seed_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-dbr-48g
+          path: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+          compression-level: 0
+          retention-days: 7
       - name: Build images
+        if: ${{ !inputs.data_seed_only }}
         id: build-images
         working-directory: device
         run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
       - name: Publish shader inventory
-        if: always()
+        if: ${{ always() && !inputs.data_seed_only }}
         uses: actions/upload-artifact@v4
         with:
           name: shader-inventory
@@ -171,7 +208,7 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/prime-list.json
           retention-days: 1
       - name: Build root storage
-        if: inputs.root_storage
+        if: ${{ inputs.root_storage && !inputs.data_seed_only }}
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -187,6 +224,7 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
       - name: Stage device artifacts
+        if: ${{ !inputs.data_seed_only }}
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
         run: |
@@ -200,13 +238,14 @@ jobs:
             zstd -T0 -3 --sparse "$target/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.data_seed_only }}
         with:
           name: sheng-macos-27
           path: artifacts/
           compression-level: 0
           retention-days: 1
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: ${{ failure() && !inputs.data_seed_only }}
         with:
           name: build-logs
           path: |
@@ -217,7 +256,7 @@ jobs:
             UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
           retention-days: 1
       - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        if: ${{ always() && !inputs.data_seed_only && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
@@ -232,7 +271,7 @@ jobs:
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
       - name: Save kernel compile records
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        if: ${{ always() && !inputs.data_seed_only && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
